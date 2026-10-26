@@ -109,6 +109,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import LazyValue, ceil_align
 
@@ -385,6 +386,12 @@ class MoEGate(nn.Module):
     ):
         super().__init__()
         self.is_nextn = is_nextn
+        self._use_tiny_router = (
+            envs.SGLANG_OPT_MIMO_TINY_ROUTER.get()
+            and get_platform().is_sm90
+            and not is_nextn
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        )
         self.dtype = getattr(torch, getattr(config, "moe_router_dtype", "float32"))
         self.weight = nn.Parameter(
             torch.empty((config.n_routed_experts, config.hidden_size), dtype=self.dtype)
@@ -410,6 +417,22 @@ class MoEGate(nn.Module):
                 hidden_states,
                 self.weight,
                 hpc_kernel_min_m=self.hpc_kernel_min_m,
+            )
+        if (
+            self._use_tiny_router
+            and hidden_states.is_cuda
+            and self.dtype == torch.bfloat16
+            and hidden_states.dtype == self.weight.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.shape[0] <= 16
+            and self.weight.shape == (256, 4096)
+            and hidden_states.is_contiguous()
+            and self.weight.is_contiguous()
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+
+            return tiny_gemm_bf16(
+                hidden_states, self.weight, out_dtype=torch.float32, max_m=16
             )
         if self.dtype != torch.float32 and hidden_states.is_cuda:
             return torch.mm(
@@ -1167,6 +1190,7 @@ class MiMoV2Model(nn.Module):
         self.pp_group = get_parallel().pp_group
         self._kv_cache_parallel_layout = resolve_linear_parallel_group("attn_tp")
         self.layers_to_capture = []
+        self._maybe_init_sm90_sp_collectives()
 
         if self.pp_group.is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -1209,6 +1233,20 @@ class MiMoV2Model(nn.Module):
                 label="MiMo",
                 include_shared_expert=False,
             )
+
+    def _maybe_init_sm90_sp_collectives(self) -> None:
+        if (
+            envs.SGLANG_OPT_MIMO_SP_COLLECTIVES.get()
+            and self.config.hidden_size == 4096
+            and get_platform().is_sm90
+            and get_parallel().attn_tp_size == 4
+            and get_moe_a2a_backend().is_megamoe()
+            and get_spec().speculative_algorithm is None
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not get_exec().overlap.enable_single_batch_overlap
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        ):
+            get_parallel().attn_tp_group.init_sm90_sp_comm()
 
     def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
         if hasattr(self.config, "scale_emb"):

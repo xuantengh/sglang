@@ -98,10 +98,6 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.mimo_rope_scale_qkv:mimo_rope_scale_qkv",
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
-        format_signature=FormatSignature(
-            supported_dtypes=("bfloat16",),
-            description="Packed MiMo QKV: QK=192, V=128, NeoX RoPE=64, BF16 cache",
-        ),
     )
 )
 

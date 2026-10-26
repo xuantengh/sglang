@@ -511,6 +511,15 @@ class SchedulerBatchResultProcessor:
                         kv_ops.append(
                             partial(checkpoint_kv_cache, req, self.tree_cache)
                         )
+                        if envs.SGLANG_OPT_EVICT_COMPLETED_PREFILL_SWA.get():
+                            kv_ops.append(
+                                partial(
+                                    batch.maybe_evict_completed_prefill_swa,
+                                    req,
+                                    self.tree_cache,
+                                    copy_done_synchronized=result.copy_done is not None,
+                                )
+                            )
                         if get_memory().enable_hisparse:
                             self.leave_prefill_launched([req])
                             kv_ops.append(
