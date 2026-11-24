@@ -61,7 +61,7 @@ from sglang.srt.layers.linear import (
     resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE, get_moe_impl_class
 from sglang.srt.layers.moe.topk import (
     TopK,
@@ -431,9 +431,7 @@ class MoEGate(nn.Module):
         ):
             from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 
-            return tiny_gemm_bf16(
-                hidden_states, self.weight, out_dtype=torch.float32, max_m=16
-            )
+            return tiny_gemm_bf16(hidden_states, self.weight, out_dtype=torch.float32)
         if self.dtype != torch.float32 and hidden_states.is_cuda:
             return torch.mm(
                 hidden_states.to(self.dtype),

@@ -3579,13 +3579,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             and not self.decoding_reqs
             and self.spec_algorithm.is_none()
             and req.kv.holds_kv
-            and req.inflight_middle_chunks <= 0
+            # This step is still counted; anything above one is another launched step.
+            and req.inflight_steps <= 1
             and not req.is_retracted
             and tree_cache.supports_swa()
             and not tree_cache.supports_prefix_sharing()
             and not get_memory().enable_hisparse
         ):
-            tree_cache.evict_sliding_windows(req, len(req.origin_input_ids))
+            # The result batch carries no tree cache of its own.
+            retire_window(req, len(req.origin_input_ids), tree_cache)
 
     def maybe_evict_swa(self):
         if self.tree_cache.supports_swa():
