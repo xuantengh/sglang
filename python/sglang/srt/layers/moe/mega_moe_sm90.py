@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
 
 
+_SM90_FP8_SCALE_FLOOR = 1e-12
+
+
 def is_sm90_fp8_mega_moe_available(experts) -> bool:
     if _device_sm != 90:
         return False
@@ -196,6 +199,11 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
 
     w13_interleaved = _interleave_l1_weight_only(w13)
     experts.w13_weight.data = w13_interleaved
+    # Workaround: fp8_mega_moe returns NaN rows for an expert with a whole group of
+    # 128 intermediate channels at scale ~1e-30 (dead channels, as in Qwen3.5-397B
+    # FP8); drop once DeepGEMM handles it. Arbitrary floor, far below a live scale.
+    experts.w13_weight_scale_inv.data.clamp_(min=_SM90_FP8_SCALE_FLOOR)
+    experts.w2_weight_scale_inv.data.clamp_(min=_SM90_FP8_SCALE_FLOOR)
     experts.mega_l1_weights = (
         experts.w13_weight.data,
         experts.w13_weight_scale_inv.data,
