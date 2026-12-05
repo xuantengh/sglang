@@ -37,6 +37,11 @@ class OpKind(enum.Enum):
     COLLECTIVE = "collective"
     DP_COPY = "dp_copy"
     COPY = "copy"
+    # DeepSeek-V4 manifold hyper-connections: the next mix coefficients, the
+    # post that rebuilds the residual streams, and the collapse + RMSNorm.
+    MHC_STATS = "mhc_stats"
+    MHC_POST = "mhc_post"
+    MHC_COMBINE_NORM = "mhc_combine_norm"
     # A megakernel the catalog knows only as an opaque replacement.
     MEGAKERNEL = "megakernel"
     OTHER = "other"
@@ -92,6 +97,13 @@ _BY_TARGET = (
     ("allreduce_residual_rmsnorm", OpKind.ALL_REDUCE_ADD_NORM),
     ("run_mega_routed_experts", OpKind.MOE_EXPERTS),
     ("tiny_gemm", OpKind.ROUTER_GEMM),
+    ("_hc_mix_stats_partial_kernel", OpKind.MHC_STATS),
+    ("_hc_mix_stats_bf16x3_kernel", OpKind.MHC_STATS),
+    ("_hc_mix_stats_reduce_kernel", OpKind.MHC_STATS),
+    ("_hc_mix_reduce_sinkhorn_kernel", OpKind.MHC_STATS),
+    ("hc_split_sinkhorn", OpKind.MHC_STATS),
+    ("_mhc_post_split_h_kernel", OpKind.MHC_POST),
+    ("_hc_combine_norm", OpKind.MHC_COMBINE_NORM),
     ("_reduce_scatter_res_op", OpKind.REDUCE_SCATTER_RESIDUAL),
     ("GroupCoordinator.all_reduce", OpKind.ALL_REDUCE),
     ("GroupCoordinator.all_gather_into_tensor", OpKind.ALL_GATHER),

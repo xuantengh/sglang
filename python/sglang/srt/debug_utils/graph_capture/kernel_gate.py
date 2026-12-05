@@ -101,3 +101,96 @@ def install_triton_gates(tracer: DispatchTracer) -> None:
         return output
 
     JITFunction.run = run
+
+
+def _gated_ffi(*, function: Callable, name: str, tracer: DispatchTracer) -> Callable:
+    def gated(*args):
+        if not tracer.is_recording:
+            return function(*args)
+
+        # FFI kernels take their destinations as plain arguments; byte diffs miss
+        # a write that leaves them unchanged, so every argument counts as written.
+        written = tuple(f"args_{index}" for index in range(len(args)))
+        with tracer.region(
+            target=gated, args=args, kwargs={}, writes=written
+        ) as outputs:
+            output = function(*args)
+            outputs.append(output)
+
+        return output
+
+    gated.__name__ = gated.__qualname__ = f"jit_{name}"
+    gated.__module__ = "sglang_jit"
+    gated._graph_gated = True
+    return gated
+
+
+def install_jit_gates(tracer: DispatchTracer) -> int:
+    """Make every tvm-ffi JIT kernel call show up as one region node.
+
+    `load_jit` modules bypass the dispatcher and are not `@debug_kernel_api`
+    kernels. A module caches each function it resolves as an attribute, so the
+    resolver is patched for later lookups and the cached ones are swapped here.
+    Returns the number of cached functions gated.
+    """
+    import tvm_ffi
+    from tvm_ffi import core
+
+    resolve = tvm_ffi.Module.__getattr__
+
+    def gated_getattr(self, name: str):
+        function = resolve(self, name)
+        if isinstance(function, core.Function):
+            function = _gated_ffi(function=function, name=name, tracer=tracer)
+            setattr(self, name, function)
+        return function
+
+    tvm_ffi.Module.__getattr__ = gated_getattr
+
+    num_gated = 0
+    for candidate in gc.get_objects():
+        if not isinstance(candidate, tvm_ffi.Module):
+            continue
+        for name, function in list(vars(candidate).items()):
+            if isinstance(function, core.Function):
+                setattr(
+                    candidate,
+                    name,
+                    _gated_ffi(function=function, name=name, tracer=tracer),
+                )
+                num_gated += 1
+
+    return num_gated
+
+
+def install_tilelang_gates(tracer: DispatchTracer) -> None:
+    """Make every TileLang kernel launch show up as one region node.
+
+    A TileLang kernel object calls its compiled adapter directly, outside the
+    dispatcher, like a Triton launch.
+    """
+    from tilelang.jit.kernel import JITKernel
+
+    original_call = JITKernel.__call__
+
+    def call(self, *args, **kwargs):
+        if not tracer.is_recording:
+            return original_call(self, *args, **kwargs)
+
+        def launch(*args, **kwargs):
+            return original_call(self, *args, **kwargs)
+
+        launch.__name__ = launch.__qualname__ = (
+            f"tilelang_{self.prim_func.attrs['global_symbol']}"
+        )
+        launch.__module__ = "sglang_tilelang"
+        written = tuple(f"args_{index}" for index in range(len(args)))
+        with tracer.region(
+            target=launch, args=args, kwargs=kwargs, writes=written
+        ) as outputs:
+            output = original_call(self, *args, **kwargs)
+            outputs.append(output)
+
+        return output
+
+    JITKernel.__call__ = call

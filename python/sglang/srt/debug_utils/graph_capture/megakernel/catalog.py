@@ -87,8 +87,8 @@ MIMO_UNITS = (
 QWEN3_5_SM90_UNITS = (
     KernelUnit(
         name="qwen3_5.lowm_in",
-        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_moe.cu",
-        summary="attention qkv_proj as one low-row block-FP8 launch with the input quantized in the kernel",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_wgmma.cu",
+        summary="attention qkv_proj as one low-row block-FP8 wgmma launch with the input quantized in the kernel",
         scope=Scope.OP,
         layer_types=frozenset({LayerType.ATTENTION, LayerType.GDN, LayerType.MOE}),
         pattern=(OpKind.LINEAR_QKV,),
@@ -96,14 +96,14 @@ QWEN3_5_SM90_UNITS = (
         model_families=frozenset({"qwen3_5"}),
         isas=_SM90,
         # sm90/lowm_moe.py:LINEAR_MAX_ROWS.
-        max_rows=2,
+        max_rows=8,
         numerics=Numerics.TOLERANCE,
         switch="graph rewrite only",
     ),
     KernelUnit(
         name="qwen3_5.lowm_in",
-        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_moe.cu",
-        summary="GDN in_proj_qkvz as one low-row block-FP8 launch with the input quantized in the kernel",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_wgmma.cu",
+        summary="GDN in_proj_qkvz and the BF16 in_proj_ba as one low-row wgmma launch with the input quantized in the kernel",
         scope=Scope.OP,
         layer_types=frozenset({LayerType.ATTENTION, LayerType.GDN, LayerType.MOE}),
         pattern=(OpKind.LINEAR,),
@@ -111,14 +111,14 @@ QWEN3_5_SM90_UNITS = (
         model_families=frozenset({"qwen3_5"}),
         isas=_SM90,
         # sm90/lowm_moe.py:LINEAR_MAX_ROWS.
-        max_rows=2,
+        max_rows=8,
         numerics=Numerics.TOLERANCE,
         switch="graph rewrite only",
     ),
     KernelUnit(
         name="qwen3_5.lowm_out",
-        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_moe.cu",
-        summary="attention o_proj and GDN out_proj as one low-row block-FP8 launch with the input quantized in the kernel",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_wgmma.cu",
+        summary="attention o_proj and GDN out_proj as one low-row block-FP8 wgmma launch with the input quantized in the kernel",
         scope=Scope.OP,
         layer_types=frozenset({LayerType.ATTENTION, LayerType.GDN, LayerType.MOE}),
         pattern=(OpKind.LINEAR_ATTN_OUT,),
@@ -126,13 +126,13 @@ QWEN3_5_SM90_UNITS = (
         model_families=frozenset({"qwen3_5"}),
         isas=_SM90,
         # sm90/lowm_moe.py:LINEAR_MAX_ROWS.
-        max_rows=2,
+        max_rows=8,
         numerics=Numerics.TOLERANCE,
         switch="graph rewrite only",
     ),
     KernelUnit(
         name="qwen3_5.lowm_se",
-        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_moe.cu",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_wgmma.cu",
         summary="shared expert gate_up_proj as one low-row block-FP8 launch with the input quantized in the kernel",
         scope=Scope.OP,
         layer_types=frozenset({LayerType.ATTENTION, LayerType.GDN, LayerType.MOE}),
@@ -141,13 +141,13 @@ QWEN3_5_SM90_UNITS = (
         model_families=frozenset({"qwen3_5"}),
         isas=_SM90,
         # sm90/lowm_moe.py:LINEAR_MAX_ROWS.
-        max_rows=2,
+        max_rows=8,
         numerics=Numerics.TOLERANCE,
         switch="graph rewrite only",
     ),
     KernelUnit(
         name="qwen3_5.lowm_se",
-        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_moe.cu",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_wgmma.cu",
         summary="shared expert down_proj as one low-row block-FP8 launch with the input quantized in the kernel",
         scope=Scope.OP,
         layer_types=frozenset({LayerType.ATTENTION, LayerType.GDN, LayerType.MOE}),
@@ -156,15 +156,18 @@ QWEN3_5_SM90_UNITS = (
         model_families=frozenset({"qwen3_5"}),
         isas=_SM90,
         # sm90/lowm_moe.py:LINEAR_MAX_ROWS.
-        max_rows=2,
+        max_rows=8,
         numerics=Numerics.TOLERANCE,
         switch="graph rewrite only",
     ),
     # Ahead of mega_moe_fp8: the first unit to claim the routed experts takes them.
     KernelUnit(
         name="qwen3_5.lowm_moe",
-        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_moe.cu",
-        summary="low-row block-FP8 routed experts in two launches (the plugin's mkm, on SM90 warps)",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/lowm_moe_se.cu",
+        summary=(
+            "low-row block-FP8 MoE block (routed + shared expert + its gate) in one launch, "
+            "a CTA cluster per (token, expert) pair (the plugin's mkm + route_shared, on SM90)"
+        ),
         scope=Scope.SUBLAYER,
         layer_types=frozenset({LayerType.MOE}),
         pattern=(OpKind.MOE_EXPERTS,),
@@ -172,8 +175,9 @@ QWEN3_5_SM90_UNITS = (
         model_families=frozenset({"qwen3_5"}),
         isas=_SM90,
         tp_sizes=frozenset({8}),
-        # sm90/lowm_moe.py:MAX_ROWS.
-        max_rows=2,
+        # sm90/lowm_moe.py:SE_MAX_ROWS with the shared-expert fold; past MAX_ROWS the
+        # routed-only path falls back to Triton at run time.
+        max_rows=16,
         numerics=Numerics.TOLERANCE,
         switch="graph rewrite only",
     ),
@@ -335,6 +339,52 @@ QWEN3_5_UNITS = (
     ),
 )
 
+DEEPSEEK_V41_SM90_UNITS = (
+    KernelUnit(
+        name="deepseek_v41.hop",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/dsv41.py",
+        summary="all-reduce + mHC post + next combine + RMSNorm on SGLang's push plane "
+        "(the plugin's hop A/B, which SGLang fuses only on Blackwell at TP2/TP4)",
+        scope=Scope.BOUNDARY,
+        layer_types=frozenset({LayerType.BOUNDARY}),
+        pattern=(OpKind.MHC_POST, OpKind.MHC_COMBINE_NORM),
+        emits=(OpKind.MEGAKERNEL,),
+        model_families=frozenset({"deepseek_v41"}),
+        isas=_SM90,
+        modes=frozenset({StepMode.DECODE, StepMode.TARGET_VERIFY}),
+        tp_sizes=frozenset({8}),
+        max_rows=96,
+        numerics=Numerics.TOLERANCE,
+        transport=Transport.LAMPORT_MAILBOX,
+    ),
+    KernelUnit(
+        name="deepseek_v41.stats_overlap",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/dsv41.py",
+        summary="the next mHC coefficients forked onto a side stream beside the sublayer "
+        "(SGLang's own kernels; SGLang forks them except in SM90 verify steps)",
+        scope=Scope.BOUNDARY,
+        layer_types=frozenset({LayerType.BOUNDARY}),
+        pattern=(OpKind.MHC_STATS, OpKind.MHC_STATS, OpKind.MHC_STATS),
+        emits=(OpKind.MHC_STATS, OpKind.MHC_STATS, OpKind.MHC_STATS),
+        model_families=frozenset({"deepseek_v41"}),
+        isas=_SM90,
+        modes=frozenset({StepMode.DECODE, StepMode.TARGET_VERIFY}),
+    ),
+    KernelUnit(
+        name="deepseek_v41.stats_overlap_wide",
+        origin="python/sglang/srt/debug_utils/graph_capture/megakernel/sm90/dsv41.py",
+        summary="the fused split-K + Sinkhorn form (32+ rows) of the next mHC coefficients forked onto a side stream beside the sublayer "
+        "(SGLang's own kernels; SGLang forks them except in SM90 verify steps)",
+        scope=Scope.BOUNDARY,
+        layer_types=frozenset({LayerType.BOUNDARY}),
+        pattern=(OpKind.MHC_STATS, OpKind.MHC_STATS),
+        emits=(OpKind.MHC_STATS, OpKind.MHC_STATS),
+        model_families=frozenset({"deepseek_v41"}),
+        isas=_SM90,
+        modes=frozenset({StepMode.DECODE, StepMode.TARGET_VERIFY}),
+    ),
+)
+
 DEEPSEEK_V41_UNITS = (
     KernelUnit(
         name="deepseek_v41.hop_b",
@@ -425,5 +475,10 @@ GLM5_3_UNITS = (
 )
 
 CATALOG = (
-    MIMO_UNITS + QWEN3_5_SM90_UNITS + QWEN3_5_UNITS + DEEPSEEK_V41_UNITS + GLM5_3_UNITS
+    MIMO_UNITS
+    + QWEN3_5_SM90_UNITS
+    + QWEN3_5_UNITS
+    + DEEPSEEK_V41_SM90_UNITS
+    + DEEPSEEK_V41_UNITS
+    + GLM5_3_UNITS
 )

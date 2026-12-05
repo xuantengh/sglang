@@ -13,6 +13,11 @@ from sglang.srt.debug_utils.graph_capture.ir import (
     META_SOURCE,
     target_name,
 )
+from sglang.srt.debug_utils.graph_capture.orphan_paths import (
+    OrphanPath,
+    find_paths,
+    follow,
+)
 from sglang.srt.debug_utils.graph_capture.tracer import (
     Capture,
     DispatchTracer,
@@ -56,6 +61,9 @@ def _host_value(value: Any) -> Any:
 
 _NOT_HOST_VALUE = object()
 
+# Forward mode name -> capture phase, named as `StepMode` values.
+_PHASES = {"DECODE": "decode", "TARGET_VERIFY": "target_verify"}
+
 
 def signature(*, args: tuple, kwargs: dict) -> Signature:
     forward_batch = _forward_batch(args=args, kwargs=kwargs)
@@ -79,6 +87,15 @@ def signature(*, args: tuple, kwargs: dict) -> Signature:
     )
 
     return forward_batch.forward_mode.name, shapes, host_fields, dp_buffers
+
+
+def _orphan_roots(*, args: tuple, kwargs: dict) -> dict[str, Any]:
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    return {
+        "attn_backend": get_attn_backend(),
+        "forward_batch": _forward_batch(args=args, kwargs=kwargs),
+    }
 
 
 def _forward_batch(*, args: tuple, kwargs: dict) -> ForwardBatch:
@@ -171,6 +188,8 @@ class ReplayProgram:
 
     def __init__(self, *, capture: Capture, decoder: torch.nn.Module):
         self._orphans = capture.orphans
+        # Orphan name -> where the forward's per-step objects hold it; see bind_orphans.
+        self._orphan_paths: dict[str, OrphanPath] = {}
         self._inputs: list[fx.Node] = []
         self._attrs: dict[fx.Node, torch.Tensor] = {}
         self._output: Any = None
@@ -242,12 +261,30 @@ class ReplayProgram:
 
         return _resolve(self._output, values, forward_batch)
 
+    def bind_orphans(self, *, args: tuple, kwargs: dict) -> int:
+        """Re-read orphans from where the traced forward found them, not by identity;
+        returns how many have such a path."""
+        self._orphan_paths = find_paths(
+            orphans=self._orphans, roots=_orphan_roots(args=args, kwargs=kwargs)
+        )
+        return len(self._orphan_paths)
+
+    def _orphan(self, *, name: str, roots: Optional[dict[str, Any]]) -> torch.Tensor:
+        traced = self._orphans[name]
+        if roots is None or name not in self._orphan_paths:
+            return traced
+        live = follow(roots=roots, path=self._orphan_paths[name])
+        if live is None or live.shape != traced.shape or live.dtype != traced.dtype:
+            return traced
+        return live
+
     def _initial_values(self, *, args: tuple, kwargs: dict) -> dict[fx.Node, Any]:
         inputs = forward_inputs(args=args, kwargs=kwargs)
+        roots = _orphan_roots(args=args, kwargs=kwargs) if self._orphan_paths else None
         values: dict[fx.Node, Any] = dict(self._attrs)
         for node in self._inputs:
             values[node] = (
-                self._orphans[node.target]
+                self._orphan(name=node.target, roots=roots)
                 if node.target in self._orphans
                 else inputs[node.target]
             )
@@ -529,12 +566,13 @@ class ReplayingForward:
             return "warmup", self._tracer.eager(*args, **kwargs)
 
         if program is None:
-            self._tracer.phase = "decode" if mode == "DECODE" else "prefill"
+            self._tracer.phase = _PHASES.get(mode, "prefill")
             output = self._tracer.trace(*args, **kwargs)
             capture = self._tracer.captures[-1]
             if self._transform is not None:
                 capture = self._transform(capture)
             program = ReplayProgram(capture=capture, decoder=self._decoder)
+            program.bind_orphans(args=args, kwargs=kwargs)
             self._programs[key] = program
             self.baked[capture.phase] = baked_arguments(capture)
             self.program_sizes[capture.phase] = (

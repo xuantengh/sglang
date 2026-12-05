@@ -18,7 +18,9 @@ from sglang.srt.debug_utils.graph_capture.boundary import (
     mega_moe_boundary,
 )
 from sglang.srt.debug_utils.graph_capture.kernel_gate import (
+    install_jit_gates,
     install_kernel_gates,
+    install_tilelang_gates,
     install_triton_gates,
     silence_kernel_api_log,
 )
@@ -54,6 +56,8 @@ def install_boundaries(*, tracer: DispatchTracer, boundaries: ExitStack) -> int:
     """
     num_gated = install_kernel_gates(tracer)
     install_triton_gates(tracer)
+    num_gated += install_jit_gates(tracer)
+    install_tilelang_gates(tracer)
     boundaries.enter_context(attention_boundary(tracer))
     boundaries.enter_context(collective_boundary(tracer))
     boundaries.enter_context(mega_moe_boundary(tracer))
@@ -68,6 +72,7 @@ def unit_transform(
     tp_rank: int,
     decoder: torch.nn.Module,
     eager_follows: bool,
+    speculative: Speculative = Speculative.NONE,
 ) -> Optional[Callable[[Capture], Capture]]:
     """Rewrite each captured graph with the megakernel units eligible for it.
 
@@ -88,7 +93,7 @@ def unit_transform(
             tp_size=parallel.tp_size,
             attn_tp_size=parallel.attn_tp_size,
             ep_size=parallel.moe_ep_size,
-            speculative=Speculative.NONE,
+            speculative=speculative,
         )
         capture, taken = apply_units(
             capture=capture, context=context, decoder=decoder, allowed=units
@@ -113,8 +118,10 @@ def install(
     units: Optional[frozenset[str]],
     output_dir: str,
     tp_rank: int,
+    modes: frozenset[str] = frozenset({"DECODE"}),
+    speculative: Speculative = Speculative.NONE,
 ) -> ReplayingForward:
-    """Serve `model`'s decode steps from captured graphs rewritten for `family`.
+    """Serve `model`'s forwards in `modes` from captured graphs rewritten for `family`.
 
     `units` restricts the rewrite as in `apply_units`; empty replays unrewritten.
     """
@@ -136,8 +143,9 @@ def install(
             decoder=decoder,
             # Prefill is not served from a graph; it takes what the graph chose.
             eager_follows=True,
+            speculative=speculative,
         ),
-        modes=frozenset({"DECODE"}),
+        modes=modes,
         timed=False,
     )
     decoder.forward = forward

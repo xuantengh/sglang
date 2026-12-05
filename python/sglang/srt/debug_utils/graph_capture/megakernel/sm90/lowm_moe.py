@@ -8,6 +8,10 @@ import torch
 
 # Rows past this run the Triton path; picked so the per-(token, expert) weight stream stays the cheaper plan.
 MAX_ROWS = 2
+# The shared-expert fold's bound (four MTP verify requests): at 32 rows the cluster kernel beat the Triton
+# block alone but served c8 4% slower than Triton with the shared expert on its side stream
+# (logs/research/qwen35_mtp/*_ab).
+SE_MAX_ROWS = 16
 _HIDDEN = 4096
 _INTER = 128
 
@@ -88,10 +92,34 @@ def lowm_moe(
     )
 
 
-# At most lowm_moe.cu:kLinearMaxTokens; past two rows DeepGEMM is faster (logs/tmp/check_lowm_linear.py).
-LINEAR_MAX_ROWS = 2
-# The weight row counts a launch covers per K.
-_LINEAR_ROWS_PER_CTA = {4096: 8, 2048: 16, 1024: 32, 512: 64, 128: 256}
+# Two MTP verify requests; at 16 rows DeepGEMM measured faster (logs/tmp/check_lowm_wgmma.py).
+LINEAR_MAX_ROWS = 8
+# lowm_wgmma.cu:kTileN and kMaxKb * 8 splits.
+_LINEAR_TILE_N = 64
+_LINEAR_MAX_K = 16 * 8 * 128
+
+
+@functools.cache
+def _module_wgmma():
+    from torch.utils.cpp_extension import load
+
+    source = Path(__file__).with_name("lowm_wgmma.cu")
+    build = os.environ.get("SGL_GRAPH_EXEC_BUILD_DIR")
+    if build is not None:
+        build = os.path.join(build, "wgmma")
+        Path(build).mkdir(parents=True, exist_ok=True)
+    return load(
+        name="sgl_sm90_lowm_wgmma",
+        sources=[str(source)],
+        extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a"],
+        build_directory=build,
+        verbose=False,
+    )
+
+
+def build_linear() -> bool:
+    _module_wgmma()
+    return True
 
 
 def linear_admits(*, weight: torch.Tensor, weight_scale: torch.Tensor) -> bool:
@@ -99,8 +127,10 @@ def linear_admits(*, weight: torch.Tensor, weight_scale: torch.Tensor) -> bool:
     return (
         weight.element_size() == 1
         and weight.is_contiguous()
-        and k in _LINEAR_ROWS_PER_CTA
-        and n % _LINEAR_ROWS_PER_CTA[k] == 0
+        and n % _LINEAR_TILE_N == 0
+        and k % 128 == 0
+        and k <= _LINEAR_MAX_K
+        and (k // 128) & (k // 128 - 1) == 0
         and weight_scale.dtype == torch.float32
         and weight_scale.is_contiguous()
         and tuple(weight_scale.shape) == ((n + 127) // 128, k // 128)
@@ -110,7 +140,47 @@ def linear_admits(*, weight: torch.Tensor, weight_scale: torch.Tensor) -> bool:
 def lowm_linear(
     x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
-    return _module().lowm_linear(x, weight, weight_scale)
+    (out,) = _module_wgmma().lowm_wgmma(x, weight, weight_scale)
+    return out
+
+
+def lowm_linear_aux(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    aux_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Block-FP8 `x . weight^T` and BF16 `x . aux_weight^T` of the same rows in one launch."""
+    out, aux = _module_wgmma().lowm_wgmma(
+        x, weight, weight_scale, aux_weight=aux_weight
+    )
+    return out, aux
+
+
+# layernorm_gated.py activations -> lowm_wgmma.cu:Gate::activation.
+GATE_ACTIVATIONS = {"swish": 1, "silu": 1, "sigmoid": 2}
+
+
+def lowm_linear_gated(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    z: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    activation: str,
+) -> torch.Tensor:
+    """Gated RMSNorm over 128-wide heads of x (layernorm_gated.RMSNorm), then the block-FP8 linear, in one launch."""
+    (out,) = _module_wgmma().lowm_wgmma(
+        x,
+        weight,
+        weight_scale,
+        gate_z=z,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        activation=GATE_ACTIVATIONS[activation],
+    )
+    return out
 
 
 @functools.cache
@@ -131,8 +201,9 @@ def _module_se():
     )
 
 
-def build_se() -> bool:
+def build_se(device: torch.device) -> bool:
     _module_se()
+    _cluster_counters(device)
     return True
 
 
@@ -150,10 +221,8 @@ def lowm_moe_se(
     shared_w2_scale: torch.Tensor,
     gate: torch.Tensor,
 ) -> torch.Tensor:
-    """Routed experts, shared expert and its sigmoid gate of one MoE block, at most MAX_ROWS tokens."""
-    # One token runs as one persistent launch (the MoE block megakernel) when this research switch is on.
-    persistent = hidden_states.shape[0] == 1 and os.environ.get(PERSISTENT_ENV) == "1"
-    return _module_se().lowm_moe_se(
+    """Routed experts, shared expert and its sigmoid gate of one MoE block in one launch, at most SE_MAX_ROWS tokens."""
+    return _module_se().lowm_moe_se_cluster(
         hidden_states,
         topk_ids,
         topk_weights,
@@ -166,14 +235,97 @@ def lowm_moe_se(
         shared_w2,
         shared_w2_scale,
         gate,
-        counters=_counters(hidden_states.device) if persistent else None,
+        counters=_cluster_counters(hidden_states.device),
     )
 
 
-PERSISTENT_ENV = "SGL_GRAPH_EXEC_LOWM_MOE_PERSISTENT"
+@functools.cache
+def _module_hop():
+    from torch.utils.cpp_extension import load
+
+    source = Path(__file__).with_name("lowm_hop.cu")
+    build = os.environ.get("SGL_GRAPH_EXEC_BUILD_DIR")
+    if build is not None:
+        build = os.path.join(build, "hop")
+        Path(build).mkdir(parents=True, exist_ok=True)
+    return load(
+        name="sgl_sm90_lowm_hop",
+        sources=[str(source)],
+        extra_cuda_cflags=["-O3", "-gencode=arch=compute_90a,code=sm_90a"],
+        build_directory=build,
+        verbose=False,
+    )
+
+
+def build_hop() -> bool:
+    _module_hop()
+    return True
+
+
+# lowm_hop.cu reads FlashInfer's one-shot Lamport buffers at 8 ranks; past 33 tokens FlashInfer
+# changes its launch geometry, and with it the RMSNorm reduction order lowm_hop.cu mirrors.
+HOP_RANKS = 8
+HOP_MAX_ROWS = 32
+
+
+def lowm_moe_se_hop(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    shared_w13: torch.Tensor,
+    shared_w13_scale: torch.Tensor,
+    shared_w2: torch.Tensor,
+    shared_w2_scale: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    workspace: torch.Tensor,
+    rank: int,
+) -> None:
+    """lowm_moe_se whose rows go into every rank's FlashInfer Lamport buffer instead of an output."""
+    _module_se().lowm_moe_se_cluster(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        shared_w13,
+        shared_w13_scale,
+        shared_w2,
+        shared_w2_scale,
+        gate,
+        counters=_cluster_counters(hidden_states.device),
+        hop_workspace=workspace,
+        hop_rank=rank,
+    )
+
+
+def lowm_hop_reduce(
+    *,
+    workspace: torch.Tensor,
+    rank: int,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rest of the one-shot all-reduce + residual + RMSNorm after a hop: (norm_out, residual_out)."""
+    norm_out, residual_out = _module_hop().lowm_hop_reduce(
+        workspace, rank, HOP_RANKS, residual, weight, eps
+    )
+    return norm_out, residual_out
 
 
 @functools.cache
-def _counters(device: torch.device) -> torch.Tensor:
-    # lowm_moe_se.cu:kCounterWords; zeroed once, the kernel leaves them zeroed for the next launch.
-    return torch.zeros(32, dtype=torch.int32, device=device)
+def _cluster_counters(device: torch.device) -> torch.Tensor:
+    # Created under a CUDA graph capture, the zeroing would replay only with that graph and the
+    # memory would belong to its pool; build_se creates them before any capture.
+    assert not torch.cuda.is_current_stream_capturing(), (
+        "lowm_moe: build_se before capturing"
+    )
+    # lowm_moe_se.cu:kClusterMaxRanks per token, for up to 64 tokens; the kernel re-zeroes them.
+    return torch.zeros(64 * 16, dtype=torch.int32, device=device)

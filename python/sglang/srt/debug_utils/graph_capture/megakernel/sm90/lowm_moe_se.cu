@@ -1,5 +1,5 @@
-// lowm_moe.cu's two launches with the MoE block's shared expert folded in as
-// one more expert per token, and the block's output written whole: out =
+// The MoE block at a few rows with its shared expert folded in as one more
+// expert per token, and the block's output written whole: out =
 // bf16(sigmoid(x . gate) * shared + bf16(routed sum)), which is what the shared
 // expert's GEMMs, SiLU-and-mul and _fused_gate_sigmoid_mul_add_kernel compute
 // after the routed experts. The shared expert has the routed experts' TP8
@@ -7,6 +7,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -386,272 +387,343 @@ __global__ void __launch_bounds__(kGemm2Threads)
   }
 }
 
-// ----- One token, one persistent launch: the MoE block as a megakernel -----
-// One CTA per SM. At entry each CTA bulk-copies every weight it will touch: up
-// to two GEMM1 units (a pair's 8 gate rows and 8 up rows, 64 KB) and its GEMM2
-// tile (the 32 rows of each expert and the shared expert, 4 KB each), so all of
-// the block's weights stream at once. GEMM1 units post to a per-pair counter; a
-// GEMM2 tile waits on its pairs' counters. The last CTA to finish zeroes the
-// counters for the next launch.
-constexpr int kUnitsPerPair1 = kInter / kGemm1Warps; // GEMM1 units of one pair
-constexpr int kSlots1 = 2;
-constexpr int kTiles2 = kHidden / kGemm2RowsPerCta;
-constexpr size_t kPersistentSmem = kSlots1 * 2 * kGemm1TileBytes +
-                                   (kMaxTopk + 1) * kGemm2TileBytes +
-                                   kHidden * sizeof(float);
-constexpr int kCounterWords =
-    32; // counters[0..topk], then the finished-CTA count at the end
-
-__device__ __forceinline__ int load_acquire(const int *p) {
-  int v;
-  asm volatile("ld.acquire.gpu.global.b32 %0, [%1];"
-               : "=r"(v)
-               : "l"(p)
-               : "memory");
-  return v;
+__device__ __forceinline__ void fence_proxy_async() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
-__device__ __forceinline__ void add_release(int *p, int v) {
-  asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(p), "r"(v)
-               : "memory");
+// x_q holds E4M3 values, exact in FP16; widened before the same FMAs, in the
+// same order, as dot_fp8x16 (no register array: indexing one through a pointer
+// puts it in local memory).
+__device__ __forceinline__ float dot_fp8x16_h(const uint4 &w, const __half *x) {
+  const __nv_fp8x2_storage_t *p =
+      reinterpret_cast<const __nv_fp8x2_storage_t *>(&w);
+  const uint4 xa = *reinterpret_cast<const uint4 *>(x);
+  const uint4 xb = *reinterpret_cast<const uint4 *>(x + 8);
+  const __half2 *h0 = reinterpret_cast<const __half2 *>(&xa);
+  const __half2 *h1 = reinterpret_cast<const __half2 *>(&xb);
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 a = __half22float2(i < 2 ? h0[2 * i] : h1[2 * i - 4]);
+    const float2 b = __half22float2(i < 2 ? h0[2 * i + 1] : h1[2 * i - 3]);
+    const float2 lo = __half22float2(
+        __half2(__nv_cvt_fp8x2_to_halfraw2(p[2 * i], __NV_E4M3)));
+    const float2 hi = __half22float2(
+        __half2(__nv_cvt_fp8x2_to_halfraw2(p[2 * i + 1], __NV_E4M3)));
+    acc = fmaf(lo.x, a.x, acc);
+    acc = fmaf(lo.y, a.y, acc);
+    acc = fmaf(hi.x, b.x, acc);
+    acc = fmaf(hi.y, b.y, acc);
+  }
+  return acc;
 }
 
-__global__ void __launch_bounds__(kGemm1Threads, 1) lowm_moe_se_persistent(
-    const __nv_bfloat16 *__restrict__ x, const int32_t *__restrict__ topk_ids,
-    const float *__restrict__ topk_weights, const uint8_t *__restrict__ w13,
-    const float *__restrict__ s13, const uint8_t *__restrict__ w2,
-    const float *__restrict__ s2, const SharedExpert shared,
-    __nv_bfloat16
-        *act, // [topk + 1, kInter], written and read inside this launch
-    int *counters, __nv_bfloat16 *__restrict__ out, int topk,
-    unsigned long long
-        *stamps) { // optional [gridDim.x, 8] %globaltimer stamps of the phases
-  extern __shared__ __align__(128) uint8_t smem[];
+// ----- One launch: a CTA cluster per (token, expert) pair ------------------
+// The plugin's mkm layout on SM90: a pair's C CTAs split GEMM1's 128 channels
+// and GEMM2's 4096 rows; the activation crosses the cluster through DSMEM, so
+// GEMM2's weights stream right behind GEMM1's through one TMA pipeline with no
+// grid-wide wait. Each pair writes its BF16-rounded rows to `partial`; per
+// (token, rank) the last pair to finish sums them in expert order. Same
+// arithmetic as lowm_moe_se_gemm1 / _gemm2.
+constexpr int kClusterStageBytes = 32 * 1024;
+constexpr int kClusterChannels =
+    4; // GEMM1 channels a stage: 4 gate + 4 up rows
+constexpr int kClusterRows = kClusterStageBytes / kInter; // GEMM2 rows a stage
+constexpr int kClusterMaxRanks = 16;
+template <int kClusterStages>
+constexpr size_t kClusterSmem =
+    size_t(kClusterStages) * kClusterStageBytes + kHidden * sizeof(__half);
+
+// Hop: the block's output goes straight into every rank's FlashInfer one-shot
+// Lamport buffer (trtllm_allreduce_fusion.cuh, 8 ranks, BF16) in place of
+// `out`; lowm_hop.cu then finishes the all-reduce. Null workspace: no hop.
+struct Hop {
+  void **workspace = nullptr;
+  int rank = 0;
+};
+constexpr int kHopRanks = 8;
+
+template <int kClusterStages>
+__global__ void __launch_bounds__(kGemm1Threads)
+    lowm_moe_se_cluster(const __nv_bfloat16 *__restrict__ x,
+                        const int32_t *topk_ids, const float *topk_weights,
+                        const uint8_t *__restrict__ w13,
+                        const float *__restrict__ s13,
+                        const uint8_t *__restrict__ w2,
+                        const float *__restrict__ s2, const SharedExpert shared,
+                        float *partial, int *counters,
+                        __nv_bfloat16 *__restrict__ out, int tokens, int topk,
+                        unsigned long long *stamps, const Hop hop) {
+  namespace cg = cooperative_groups;
+  // Optional [gridDim.x, 8] %globaltimer stamps of the phases.
   auto stamp = [&](int at) {
     if (stamps != nullptr && threadIdx.x == 0) {
-      unsigned long long t;
-      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-      stamps[blockIdx.x * 8 + at] = t;
+      unsigned long long now;
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+      stamps[blockIdx.x * 8 + at] = now;
     }
   };
   stamp(0);
-  uint8_t *g1_tiles = smem; // slot s: gate rows, then up rows
-  uint8_t *g2_tiles = g1_tiles + kSlots1 * 2 * kGemm1TileBytes;
-  float *x_q =
-      reinterpret_cast<float *>(g2_tiles + (kMaxTopk + 1) * kGemm2TileBytes);
+  cg::cluster_group cluster = cg::this_cluster();
+  extern __shared__ __align__(128) uint8_t smem[];
+  __half *x_q =
+      reinterpret_cast<__half *>(smem + kClusterStages * kClusterStageBytes);
   __shared__ float x_scale[kHidden / kBlock];
-  __shared__ float g1_scale[kSlots1][2][kHidden / kBlock];
-  __shared__ __align__(16) float a_q[kMaxTopk + 1][kInter];
-  __shared__ float a_scale[kMaxTopk + 1];
+  __shared__ float act_local[kInter];
+  __shared__ __align__(16) float a_q[kInter];
+  __shared__ float a_scale;
+  __shared__ float row_dot[2][kClusterChannels];
+  // GEMM1's gate and up block scales, then GEMM2's, for this pair.
+  __shared__ float w_scale[3 * (kHidden / kBlock)];
   __shared__ float gate_partial[kGemm1Threads / 32];
-  __shared__ uint64_t bars[kSlots1 + 1];
+  __shared__ int is_last;
+  __shared__ uint64_t full[kClusterStages];
 
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5,
-            part = threadIdx.x & 7;
-  const int pairs = topk + 1;
-  const int units1 = pairs * kUnitsPerPair1;
-  const int tile = blockIdx.x; // the GEMM2 tile, when < kTiles2
-
-  auto unit_expert = [&](int unit) -> int64_t {
-    return unit / kUnitsPerPair1 < topk ? topk_ids[unit / kUnitsPerPair1] : 0;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int ranks = cluster.num_blocks();
+  const int rank = cluster.block_rank();
+  const int pair = blockIdx.x / ranks;
+  const bool is_shared = pair >= tokens * topk;
+  const int token = is_shared ? pair - tokens * topk : pair / topk;
+  const int channels = kInter / ranks, rows = kHidden / ranks;
+  const int units1 = channels / kClusterChannels,
+            units = units1 + rows / kClusterRows;
+  // Set once the routing is known; the shared expert's right away.
+  int64_t expert = 0;
+  const uint8_t *gate_up = nullptr, *down = nullptr;
+  auto locate = [&]() {
+    gate_up = (is_shared ? shared.w13 : w13) +
+              (expert * 2 * kInter + rank * channels) * kHidden;
+    down = (is_shared ? shared.w2 : w2 + expert * kHidden * kInter) +
+           int64_t(rank) * rows * kInter;
   };
-  auto unit_rows = [&](int unit) -> const uint8_t * {
-    const int pair = unit / kUnitsPerPair1,
-              channel0 = (unit % kUnitsPerPair1) * kGemm1Warps;
-    const uint8_t *base = pair < topk ? w13 : shared.w13;
-    return base + (unit_expert(unit) * 2 * kInter + channel0) * kHidden;
-  };
 
-  if (threadIdx.x == 0) {
-    for (int slot = 0; slot < kSlots1; ++slot) {
-      const int unit = blockIdx.x + slot * gridDim.x;
-      mbar_init(&bars[slot], 1);
-      if (unit < units1) {
-        const uint8_t *rows = unit_rows(unit);
-        mbar_expect_tx(&bars[slot], 2 * kGemm1TileBytes);
-        bulk_load(g1_tiles + slot * 2 * kGemm1TileBytes, rows, kGemm1TileBytes,
-                  &bars[slot]);
-        bulk_load(g1_tiles + slot * 2 * kGemm1TileBytes + kGemm1TileBytes,
-                  rows + int64_t(kInter) * kHidden, kGemm1TileBytes,
-                  &bars[slot]);
-      }
-    }
-    mbar_init(&bars[kSlots1], 1);
-    if (tile < kTiles2) {
-      mbar_expect_tx(&bars[kSlots1], pairs * kGemm2TileBytes);
-      for (int k = 0; k < topk; ++k) {
-        bulk_load(
-            g2_tiles + k * kGemm2TileBytes,
-            w2 + (int64_t(topk_ids[k]) * kHidden + tile * kGemm2RowsPerCta) *
-                     kInter,
-            kGemm2TileBytes, &bars[kSlots1]);
-      }
-      bulk_load(g2_tiles + kMaxTopk * kGemm2TileBytes,
-                shared.w2 + int64_t(tile) * kGemm2RowsPerCta * kInter,
-                kGemm2TileBytes, &bars[kSlots1]);
-    }
-  }
-
-  // Scales of the GEMM1 units, and the token's activation quantized once.
-  if (threadIdx.x < kSlots1 * 2 * (kHidden / kBlock)) {
-    const int slot = threadIdx.x / (2 * (kHidden / kBlock)),
-              i = threadIdx.x % (2 * (kHidden / kBlock));
-    const int unit = blockIdx.x + slot * gridDim.x;
+  auto issue = [&](int unit) {
+    const int stage = unit % kClusterStages;
+    uint8_t *dst = smem + stage * kClusterStageBytes;
+    mbar_expect_tx(&full[stage], kClusterStageBytes);
     if (unit < units1) {
-      const float *scales = unit / kUnitsPerPair1 < topk ? s13 : shared.s13;
-      g1_scale[slot][i / (kHidden / kBlock)][i % (kHidden / kBlock)] =
-          scales[unit_expert(unit) * 2 * (kHidden / kBlock) + i];
+      const uint8_t *rows4 =
+          gate_up + int64_t(unit) * kClusterChannels * kHidden;
+      bulk_load(dst, rows4, kClusterStageBytes / 2, &full[stage]);
+      bulk_load(dst + kClusterStageBytes / 2, rows4 + int64_t(kInter) * kHidden,
+                kClusterStageBytes / 2, &full[stage]);
+    } else {
+      bulk_load(dst, down + int64_t(unit - units1) * kClusterStageBytes,
+                kClusterStageBytes, &full[stage]);
     }
+  };
+
+  if (is_shared)
+    locate();
+  if (threadIdx.x == 0) {
+    for (int s = 0; s < kClusterStages; ++s)
+      mbar_init(&full[s], 1);
+    if (is_shared)
+      for (int unit = 0; unit < min(units, kClusterStages); ++unit)
+        issue(unit);
   }
-  float gate_dot;
+  float route = 1.f;
   {
     float v[16], gv[16];
-    load_bf16x16(x + threadIdx.x * 16, v);
+    load_bf16x16(x + int64_t(token) * kHidden + threadIdx.x * 16, v);
+    // The shared expert gate's logit, used only if this CTA ends up summing.
     load_bf16x16(shared.gate + threadIdx.x * 16, gv);
-    gate_dot = 0.f;
+    float dot = 0.f;
 #pragma unroll
     for (int i = 0; i < 16; ++i)
-      gate_dot = fmaf(v[i], gv[i], gate_dot);
+      dot = fmaf(v[i], gv[i], dot);
+    dot = warp_sum(dot);
+    if (lane == 0)
+      gate_partial[warp] = dot;
     const float scale = quantize_group(v);
-    store16(x_q + threadIdx.x * 16, v);
+    __half2 *dst = reinterpret_cast<__half2 *>(x_q + threadIdx.x * 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      dst[i] = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
     if ((threadIdx.x & 7) == 0)
       x_scale[threadIdx.x / 8] = scale;
   }
-  gate_dot = warp_sum(gate_dot);
-  if (lane == 0)
-    gate_partial[warp] = gate_dot;
-  __syncthreads();
 
-  // GEMM1: one channel a warp; each finished unit adds its 8 channels to the
-  // pair's counter.
-  for (int slot = 0; slot < kSlots1; ++slot) {
-    const int unit = blockIdx.x + slot * gridDim.x;
-    if (unit >= units1)
-      break;
-    mbar_wait(&bars[slot], 0);
-    stamp(1 + slot);
-    const uint8_t *gate_row =
-        g1_tiles + slot * 2 * kGemm1TileBytes + warp * kHidden;
-    const uint8_t *up_row = gate_row + kGemm1TileBytes;
-    float acc_g = 0.f, acc_u = 0.f;
-#pragma unroll
-    for (int s = 0; s < kStripes; ++s) {
-      const int offset = s * 512 + lane * 16;
-      const int block = offset / kBlock;
-      const float *xv = x_q + offset;
-      acc_g = fmaf(
-          dot_fp8x16(*reinterpret_cast<const uint4 *>(gate_row + offset), xv),
-          x_scale[block] * g1_scale[slot][0][block], acc_g);
-      acc_u = fmaf(
-          dot_fp8x16(*reinterpret_cast<const uint4 *>(up_row + offset), xv),
-          x_scale[block] * g1_scale[slot][1][block], acc_u);
-    }
-    acc_g = warp_sum(acc_g);
-    acc_u = warp_sum(acc_u);
-    const int pair = unit / kUnitsPerPair1,
-              channel = (unit % kUnitsPerPair1) * kGemm1Warps + warp;
-    if (lane == 0) {
-      // GEMM1 is stored in BF16 and SiLU-and-mul reads it back, on both the
-      // Triton and the shared expert path.
-      const float g = __bfloat162float(__float2bfloat16(acc_g));
-      const float u = __bfloat162float(__float2bfloat16(acc_u));
-      act[pair * kInter + channel] =
-          __float2bfloat16(g / (1.f + __expf(-g)) * u);
-      add_release(counters + pair, 1);
-    }
+  // The routing is the PDL primary's output: read it through L2 after the wait.
+  pdl_wait();
+  if (!is_shared) {
+    expert = __ldcg(topk_ids + pair);
+    route = __ldcg(topk_weights + pair);
+    locate();
+    if (threadIdx.x == 0)
+      for (int unit = 0; unit < min(units, kClusterStages); ++unit)
+        issue(unit);
   }
+  if (threadIdx.x < 3 * (kHidden / kBlock)) {
+    const int i = threadIdx.x;
+    w_scale[i] =
+        i < 2 * (kHidden / kBlock)
+            ? __ldg((is_shared ? shared.s13 : s13) +
+                    expert * 2 * (kHidden / kBlock) + i)
+            : __ldg((is_shared ? shared.s2 : s2 + expert * (kHidden / kBlock)) +
+                    i - 2 * (kHidden / kBlock));
+  }
+  __syncthreads();
+  stamp(1);
+  for (int unit = 0; unit < units; ++unit) {
+    const int stage = unit % kClusterStages;
+    const uint8_t *tile = smem + stage * kClusterStageBytes;
+    mbar_wait(&full[stage], (unit / kClusterStages) & 1);
+    if (unit == 0)
+      stamp(2);
 
-  stamp(3);
-  if (tile < kTiles2) {
-    const int row = tile * kGemm2RowsPerCta + (threadIdx.x >> 3);
-    float w_scale[kMaxTopk + 1], route[kMaxTopk];
+    if (unit < units1) {
+      // Warps 0-3: the stage's gate rows; warps 4-7: its up rows.
+      const int half = warp / kClusterChannels, c = warp % kClusterChannels;
+      const uint8_t *row = tile + half * (kClusterStageBytes / 2) + c * kHidden;
+      float acc = 0.f;
 #pragma unroll
-    for (int k = 0; k < kMaxTopk; ++k) {
-      if (k < topk) {
-        w_scale[k] = __ldg(s2 + int64_t(topk_ids[k]) * (kHidden / kBlock) +
-                           row / kBlock);
-        route[k] = __ldg(topk_weights + k);
+      for (int s = 0; s < kStripes; ++s) {
+        const int offset = s * 512 + lane * 16;
+        const int block = offset / kBlock;
+        const uint4 w = *reinterpret_cast<const uint4 *>(row + offset);
+        acc = fmaf(dot_fp8x16_h(w, x_q + offset),
+                   x_scale[block] * w_scale[half * (kHidden / kBlock) + block],
+                   acc);
       }
-    }
-    w_scale[kMaxTopk] = __ldg(shared.s2 + row / kBlock);
-
-    if (threadIdx.x < pairs) {
-      // Back off so the polls do not crowd the producers' counter updates in
-      // L2.
-      while (load_acquire(counters + threadIdx.x) < kInter)
-        __nanosleep(64);
-    }
-    __syncthreads();
-    stamp(4);
-    {
-      // Every thread quantizes so the shuffles see full warps; threads past the
-      // rows repeat the last.
-      const int slot = min(int(threadIdx.x / 8), topk);
-      float v[16];
-      load_bf16x16_cg(act + slot * kInter + part * 16, v);
-      const float scale = quantize_group(v);
-      if (threadIdx.x < pairs * 8) {
-        const int dst = slot < topk ? slot : kMaxTopk;
-        store16(&a_q[dst][part * 16], v);
+      acc = warp_sum(acc);
+      if (lane == 0)
+        row_dot[half][c] = acc;
+      __syncthreads();
+      if (threadIdx.x < kClusterChannels) {
+        const float g =
+            __bfloat162float(__float2bfloat16(row_dot[0][threadIdx.x]));
+        const float u =
+            __bfloat162float(__float2bfloat16(row_dot[1][threadIdx.x]));
+        act_local[rank * channels + unit * kClusterChannels + threadIdx.x] =
+            __bfloat162float(__float2bfloat16(g / (1.f + __expf(-g)) * u));
+      }
+    } else {
+      if (unit == units1) {
+        // The pair's whole activation row, from every rank's slice.
+        stamp(3);
+        cluster.sync();
+        if (threadIdx.x < kInter)
+          a_q[threadIdx.x] = *cluster.map_shared_rank(&act_local[threadIdx.x],
+                                                      threadIdx.x / channels);
+        __syncthreads();
+        if (warp == 0) {
+          const int part = lane & 7;
+          float v[16];
+#pragma unroll
+          for (int i = 0; i < 16; ++i)
+            v[i] = a_q[part * 16 + i];
+          __syncwarp();
+          const float scale = quantize_group(v);
+          if (lane < 8) {
+            store16(a_q + part * 16, v);
+            if (lane == 0)
+              a_scale = scale;
+          }
+        }
+        // No rank leaves while a peer may still read its slice.
+        cluster.sync();
+        stamp(4);
+      }
+      const int part = threadIdx.x & 7;
+      const int base = rank * rows + (unit - units1) * kClusterRows;
+      float *dst = partial + int64_t(pair) * kHidden;
+#pragma unroll 1
+      for (int pass = 0; pass < kClusterRows / kGemm2RowsPerCta; ++pass) {
+        const int local = pass * kGemm2RowsPerCta + (threadIdx.x >> 3);
+        const int row = base + local;
+        const uint4 w =
+            *reinterpret_cast<const uint4 *>(tile + local * kInter + part * 16);
+        const float dot = group8_sum(dot_fp8x16(w, a_q + part * 16));
+        const float down_scale = w_scale[2 * (kHidden / kBlock) + row / kBlock];
+        const float value =
+            is_shared
+                ? __bfloat162float(__float2bfloat16(dot * a_scale * down_scale))
+                : __bfloat162float(
+                      __float2bfloat16(dot * (a_scale * down_scale) * route));
         if (part == 0)
-          a_scale[dst] = scale;
+          dst[row] = value;
       }
     }
-    __syncthreads();
-    mbar_wait(&bars[kSlots1], 0);
-    stamp(5);
 
-    float routed = 0.f;
-#pragma unroll
-    for (int k = 0; k < kMaxTopk; ++k) {
-      if (k < topk) {
-        const uint4 w = *reinterpret_cast<const uint4 *>(
-            g2_tiles + k * kGemm2TileBytes + threadIdx.x * 16);
-        const float value = group8_sum(dot_fp8x16(w, a_q[k] + part * 16)) *
-                            (a_scale[k] * w_scale[k]);
-        // The fused GEMM2 applies the routed weight before its BF16 store; the
-        // sum reduces those in FP32.
-        routed += __bfloat162float(__float2bfloat16(value * route[k]));
-      }
-    }
-    const uint4 ws = *reinterpret_cast<const uint4 *>(
-        g2_tiles + kMaxTopk * kGemm2TileBytes + threadIdx.x * 16);
-    const float shared_out = __bfloat162float(
-        __float2bfloat16(group8_sum(dot_fp8x16(ws, a_q[kMaxTopk] + part * 16)) *
-                         a_scale[kMaxTopk] * w_scale[kMaxTopk]));
-    float logit = 0.f;
-#pragma unroll
-    for (int i = 0; i < kGemm1Threads / 32; ++i)
-      logit += gate_partial[i];
-    const float gate = 1.f / (1.f + __expf(-logit));
-    if (part == 0) {
-      const float routed_bf16 = __bfloat162float(__float2bfloat16(routed));
-      out[row] = __float2bfloat16(gate * shared_out + routed_bf16);
+    __syncthreads();
+    if (threadIdx.x == 0 && unit + kClusterStages < units) {
+      fence_proxy_async();
+      issue(unit + kClusterStages);
     }
   }
 
-  __syncthreads();
-  stamp(6);
+  stamp(5);
+  // The last of a token's topk + 1 pairs at this rank sums its rows.
   if (threadIdx.x == 0) {
     __threadfence();
-    if (atomicAdd(counters + kCounterWords - 1, 1) == int(gridDim.x) - 1) {
-      for (int i = 0; i < kCounterWords; ++i)
-        counters[i] = 0;
+    int *counter = counters + token * kClusterMaxRanks + rank;
+    is_last = atomicAdd(counter, 1) == topk;
+    if (is_last) {
+      *counter = 0;
       __threadfence();
     }
   }
+  __syncthreads();
+  stamp(6);
+  if (!is_last)
+    return;
+
+  float logit = 0.f;
+#pragma unroll
+  for (int i = 0; i < kGemm1Threads / 32; ++i)
+    logit += gate_partial[i];
+  const float gate = 1.f / (1.f + __expf(-logit));
+  for (int row = rank * rows + threadIdx.x; row < (rank + 1) * rows;
+       row += blockDim.x) {
+    float values[kMaxTopk];
+#pragma unroll
+    for (int k = 0; k < kMaxTopk; ++k)
+      if (k < topk)
+        values[k] = __ldcg(partial + int64_t(token * topk + k) * kHidden + row);
+    float routed = 0.f;
+#pragma unroll
+    for (int k = 0; k < kMaxTopk; ++k)
+      if (k < topk)
+        routed += values[k];
+    const float shared_out =
+        __ldcg(partial + int64_t(tokens * topk + token) * kHidden + row);
+    const float routed_bf16 = __bfloat162float(__float2bfloat16(routed));
+    const __nv_bfloat16 value =
+        __float2bfloat16(gate * shared_out + routed_bf16);
+    if (hop.workspace == nullptr) {
+      out[int64_t(token) * kHidden + row] = value;
+      continue;
+    }
+    // Lamport payload: -0 is the not-yet-written mark, so it travels as +0.
+    __nv_bfloat16_raw raw = value;
+    if (raw.x == 0x8000)
+      raw.x = 0;
+    const int *control =
+        reinterpret_cast<const int *>(hop.workspace[3 * kHopRanks]);
+    const int64_t offset = int64_t(control[2] % 3) * control[3];
+    const int64_t element =
+        int64_t(hop.rank) * tokens * kHidden + int64_t(token) * kHidden + row;
+#pragma unroll
+    for (int r = 0; r < kHopRanks; ++r)
+      reinterpret_cast<__nv_bfloat16_raw *>(
+          reinterpret_cast<uint8_t *>(hop.workspace[2 * kHopRanks + r]) +
+          offset)[element] = raw;
+  }
+  __syncthreads();
+  stamp(7);
 }
 
 } // namespace
 
-std::vector<torch::Tensor>
-lowm_moe_se_debug(torch::Tensor x, torch::Tensor topk_ids,
-                  torch::Tensor topk_weights, torch::Tensor w13,
-                  torch::Tensor s13, torch::Tensor w2, torch::Tensor s2,
-                  torch::Tensor shared_w13, torch::Tensor shared_s13,
-                  torch::Tensor shared_w2, torch::Tensor shared_s2,
-                  torch::Tensor gate, c10::optional<torch::Tensor> counters,
-                  c10::optional<torch::Tensor> stamps) {
+// Two launches (GEMM1, then GEMM2 as its PDL dependent): the reference the
+// cluster kernel is checked against bit for bit.
+torch::Tensor lowm_moe_se_two_launch(
+    torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_weights,
+    torch::Tensor w13, torch::Tensor s13, torch::Tensor w2, torch::Tensor s2,
+    torch::Tensor shared_w13, torch::Tensor shared_s13, torch::Tensor shared_w2,
+    torch::Tensor shared_s2, torch::Tensor gate) {
   const int tokens = x.size(0), topk = topk_ids.size(1);
   TORCH_CHECK(x.size(1) == kHidden && x.scalar_type() == at::kBFloat16 &&
               x.is_contiguous());
@@ -677,38 +749,6 @@ lowm_moe_se_debug(torch::Tensor x, torch::Tensor topk_ids,
   const at::cuda::CUDAGuard guard(x.device());
   auto stream = at::cuda::getCurrentCUDAStream();
   auto act = torch::empty({tokens * (topk + 1), kInter}, x.options());
-  if (tokens == 1 && counters.has_value()) {
-    const int ctas =
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    TORCH_CHECK(ctas >= kTiles2 &&
-                    ctas * kSlots1 >= (topk + 1) * kUnitsPerPair1,
-                "too few SMs for one wave");
-    TORCH_CHECK(counters->numel() >= kCounterWords &&
-                counters->scalar_type() == at::kInt);
-    auto out = torch::empty({tokens, kHidden}, x.options());
-    C10_CUDA_CHECK(cudaFuncSetAttribute(
-        lowm_moe_se_persistent, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        int(kPersistentSmem)));
-    lowm_moe_se_persistent<<<ctas, kGemm1Threads, kPersistentSmem, stream>>>(
-        reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
-        topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
-        reinterpret_cast<const uint8_t *>(w13.data_ptr()),
-        s13.data_ptr<float>(), reinterpret_cast<const uint8_t *>(w2.data_ptr()),
-        s2.data_ptr<float>(),
-        SharedExpert{reinterpret_cast<const uint8_t *>(shared_w13.data_ptr()),
-                     shared_s13.data_ptr<float>(),
-                     reinterpret_cast<const uint8_t *>(shared_w2.data_ptr()),
-                     shared_s2.data_ptr<float>(),
-                     reinterpret_cast<const __nv_bfloat16 *>(gate.data_ptr())},
-        reinterpret_cast<__nv_bfloat16 *>(act.data_ptr()),
-        counters->data_ptr<int>(),
-        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), topk,
-        stamps.has_value()
-            ? reinterpret_cast<unsigned long long *>(stamps->data_ptr())
-            : nullptr);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {act, out};
-  }
   auto out = torch::empty({tokens, kHidden}, x.options());
   SharedExpert shared{reinterpret_cast<const uint8_t *>(shared_w13.data_ptr()),
                       shared_s13.data_ptr<float>(),
@@ -746,31 +786,132 @@ lowm_moe_se_debug(torch::Tensor x, torch::Tensor topk_ids,
       reinterpret_cast<const uint8_t *>(w2.data_ptr()), s2.data_ptr<float>(),
       shared, reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), tokens, topk));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return {act, out};
+  return out;
 }
 
-torch::Tensor lowm_moe_se(torch::Tensor x, torch::Tensor topk_ids,
-                          torch::Tensor topk_weights, torch::Tensor w13,
-                          torch::Tensor s13, torch::Tensor w2, torch::Tensor s2,
-                          torch::Tensor shared_w13, torch::Tensor shared_s13,
-                          torch::Tensor shared_w2, torch::Tensor shared_s2,
-                          torch::Tensor gate,
-                          c10::optional<torch::Tensor> counters) {
-  return lowm_moe_se_debug(x, topk_ids, topk_weights, w13, s13, w2, s2,
-                           shared_w13, shared_s13, shared_w2, shared_s2, gate,
-                           counters, c10::nullopt)[1];
+template <int kStages>
+void launch_cluster(const torch::Tensor &x, const int32_t *topk_ids,
+                    const float *topk_weights, int topk,
+                    const torch::Tensor &w13, const torch::Tensor &s13,
+                    const torch::Tensor &w2, const torch::Tensor &s2,
+                    const SharedExpert &shared, torch::Tensor &partial,
+                    torch::Tensor &counters, torch::Tensor &out, int ranks,
+                    unsigned long long *stamps, const Hop &hop) {
+  const int tokens = x.size(0);
+  const int pairs = tokens * (topk + 1);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  C10_CUDA_CHECK(cudaFuncSetAttribute(
+      lowm_moe_se_cluster<kStages>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+      int(kClusterSmem<kStages>)));
+  C10_CUDA_CHECK(
+      cudaFuncSetAttribute(lowm_moe_se_cluster<kStages>,
+                           cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(pairs * ranks);
+  config.blockDim = dim3(kGemm1Threads);
+  config.dynamicSmemBytes = kClusterSmem<kStages>;
+  config.stream = stream;
+  cudaLaunchAttribute attributes[2];
+  attributes[0].id = cudaLaunchAttributeClusterDimension;
+  attributes[0].val.clusterDim.x = ranks;
+  attributes[0].val.clusterDim.y = 1;
+  attributes[0].val.clusterDim.z = 1;
+  // The router's kernel is the primary; shared-expert loads and the input
+  // quantization start before it ends.
+  attributes[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attributes[1].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attributes;
+  config.numAttrs = 2;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(
+      &config, lowm_moe_se_cluster<kStages>,
+      reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()), topk_ids,
+      topk_weights, reinterpret_cast<const uint8_t *>(w13.data_ptr()),
+      s13.data_ptr<float>(), reinterpret_cast<const uint8_t *>(w2.data_ptr()),
+      s2.data_ptr<float>(), shared, partial.data_ptr<float>(),
+      counters.data_ptr<int>(),
+      reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), tokens, topk, stamps,
+      hop));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor lowm_moe_se_cluster_launch(
+    torch::Tensor x, torch::Tensor topk_ids, torch::Tensor topk_weights,
+    torch::Tensor w13, torch::Tensor s13, torch::Tensor w2, torch::Tensor s2,
+    torch::Tensor shared_w13, torch::Tensor shared_s13, torch::Tensor shared_w2,
+    torch::Tensor shared_s2, torch::Tensor gate, torch::Tensor counters,
+    int64_t ranks_override, c10::optional<torch::Tensor> stamps, int64_t stages,
+    c10::optional<torch::Tensor> hop_workspace, int64_t hop_rank) {
+  const int tokens = x.size(0), topk = topk_ids.size(1);
+  TORCH_CHECK(x.size(1) == kHidden && x.scalar_type() == at::kBFloat16 &&
+              x.is_contiguous());
+  TORCH_CHECK(topk <= kMaxTopk && topk_ids.scalar_type() == at::kInt &&
+              topk_ids.is_contiguous());
+  TORCH_CHECK(topk_weights.scalar_type() == at::kFloat &&
+              topk_weights.is_contiguous());
+  TORCH_CHECK(w13.size(1) == 2 * kInter && w13.size(2) == kHidden &&
+              w2.size(1) == kHidden && w2.size(2) == kInter &&
+              w2.is_contiguous());
+  TORCH_CHECK(shared_w13.is_contiguous() && shared_w2.is_contiguous() &&
+              gate.is_contiguous());
+  TORCH_CHECK(counters.scalar_type() == at::kInt &&
+              counters.numel() >= tokens * kClusterMaxRanks);
+
+  const at::cuda::CUDAGuard guard(x.device());
+  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const int pairs = tokens * (topk + 1);
+  // Two stages keep three CTAs on an SM; the most ranks those slots hold,
+  // at most 8 past one token: 16 / 8 / 8 / 4 ranks at 1 / 2 / 4 / 8 tokens
+  // measured fastest (logs/tmp/diag_lowm_cluster_sweep.py).
+  const int max_ranks = pairs < 16 ? kClusterMaxRanks : 8;
+  int ranks = 1;
+  while (ranks < max_ranks && pairs * ranks * 2 <= 3 * sms)
+    ranks *= 2;
+  if (ranks_override > 0) {
+    TORCH_CHECK(ranks_override <= kClusterMaxRanks &&
+                (ranks_override & (ranks_override - 1)) == 0);
+    ranks = int(ranks_override);
+  }
+  auto out = torch::empty({tokens, kHidden}, x.options());
+  auto partial = torch::empty({pairs, kHidden}, x.options().dtype(at::kFloat));
+  SharedExpert shared{reinterpret_cast<const uint8_t *>(shared_w13.data_ptr()),
+                      shared_s13.data_ptr<float>(),
+                      reinterpret_cast<const uint8_t *>(shared_w2.data_ptr()),
+                      shared_s2.data_ptr<float>(),
+                      reinterpret_cast<const __nv_bfloat16 *>(gate.data_ptr())};
+
+  unsigned long long *stamp_ptr =
+      stamps.has_value()
+          ? reinterpret_cast<unsigned long long *>(stamps->data_ptr())
+          : nullptr;
+  const int32_t *ids = topk_ids.data_ptr<int32_t>();
+  const float *weights = topk_weights.data_ptr<float>();
+  TORCH_CHECK(stages == 2 || stages == 3);
+  Hop hop;
+  if (hop_workspace.has_value()) {
+    hop.workspace = reinterpret_cast<void **>(hop_workspace->data_ptr());
+    hop.rank = int(hop_rank);
+  }
+  if (stages == 2)
+    launch_cluster<2>(x, ids, weights, topk, w13, s13, w2, s2, shared, partial,
+                      counters, out, ranks, stamp_ptr, hop);
+  else
+    launch_cluster<3>(x, ids, weights, topk, w13, s13, w2, s2, shared, partial,
+                      counters, out, ranks, stamp_ptr, hop);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("lowm_moe_se", &lowm_moe_se, py::arg("x"), py::arg("topk_ids"),
-        py::arg("topk_weights"), py::arg("w13"), py::arg("s13"), py::arg("w2"),
-        py::arg("s2"), py::arg("shared_w13"), py::arg("shared_s13"),
-        py::arg("shared_w2"), py::arg("shared_s2"), py::arg("gate"),
-        py::arg("counters") = py::none());
-  m.def("lowm_moe_se_debug", &lowm_moe_se_debug, py::arg("x"),
+  m.def("lowm_moe_se_cluster", &lowm_moe_se_cluster_launch, py::arg("x"),
         py::arg("topk_ids"), py::arg("topk_weights"), py::arg("w13"),
         py::arg("s13"), py::arg("w2"), py::arg("s2"), py::arg("shared_w13"),
         py::arg("shared_s13"), py::arg("shared_w2"), py::arg("shared_s2"),
-        py::arg("gate"), py::arg("counters") = py::none(),
-        py::arg("stamps") = py::none());
+        py::arg("gate"), py::arg("counters"), py::arg("ranks") = 0,
+        py::arg("stamps") = py::none(), py::arg("stages") = 2,
+        py::arg("hop_workspace") = py::none(), py::arg("hop_rank") = 0);
+  m.def("lowm_moe_se_two_launch", &lowm_moe_se_two_launch, py::arg("x"),
+        py::arg("topk_ids"), py::arg("topk_weights"), py::arg("w13"),
+        py::arg("s13"), py::arg("w2"), py::arg("s2"), py::arg("shared_w13"),
+        py::arg("shared_s13"), py::arg("shared_w2"), py::arg("shared_s2"),
+        py::arg("gate"));
 }

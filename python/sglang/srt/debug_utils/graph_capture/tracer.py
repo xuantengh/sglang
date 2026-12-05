@@ -135,8 +135,16 @@ def is_uninitialised_allocation(function: Callable) -> bool:
     )
 
 
+# Elements summed per float64 chunk, so a pool-sized tensor needs no full copy.
+_CHECKSUM_CHUNK = 1 << 26
+
+
 def checksum(tensor: torch.Tensor) -> float:
-    return tensor.double().sum().item()
+    flat = tensor.reshape(-1)
+    return sum(
+        flat[start : start + _CHECKSUM_CHUNK].double().sum().item()
+        for start in range(0, flat.numel(), _CHECKSUM_CHUNK)
+    )
 
 
 def _raw_bytes(tensor: torch.Tensor) -> torch.Tensor:
@@ -652,15 +660,21 @@ class DispatchTracer:
 
     @contextmanager
     def _recording_stream_waits(self):
-        """Make `Stream.wait_stream` a node: which work overlaps is decided by where
-        the model put its waits, not by the order of the operators."""
-        original = torch.cuda.Stream.wait_stream
+        """Make stream waits nodes: which work overlaps is decided by where the model
+        put its waits, not by the order of the operators.
 
-        def recorded(waiter: torch.cuda.Stream, waited: torch.cuda.Stream) -> None:
-            original(waiter, waited)
-            if not self.is_recording:
-                return
+        `Stream.wait_stream` is recorded as itself. An event wait becomes a wait on
+        the stream the event was recorded on, at the wait; a replay enqueues in graph
+        order, so that waits for at least the work the event covered.
+        """
+        original_wait_stream = torch.cuda.Stream.wait_stream
+        original_record = torch.cuda.Event.record
+        original_wait = torch.cuda.Event.wait
+        # id(event) -> stream it was last recorded on, during this forward.
+        recorded_on: dict[int, torch.cuda.Stream] = {}
+        inside_wait_stream = [False]
 
+        def add_wait(waiter: torch.cuda.Stream, waited: torch.cuda.Stream) -> None:
             sides = (self._side_stream(waiter), self._side_stream(waited))
             self._builder.add_operator(
                 target=wait_stream,
@@ -675,11 +689,40 @@ class DispatchTracer:
                 call=(wait_stream, sides, {}),
             )
 
-        torch.cuda.Stream.wait_stream = recorded
+        def recorded_wait_stream(
+            waiter: torch.cuda.Stream, waited: torch.cuda.Stream
+        ) -> None:
+            inside_wait_stream[0] = True
+            try:
+                original_wait_stream(waiter, waited)
+            finally:
+                inside_wait_stream[0] = False
+            if self.is_recording:
+                add_wait(waiter, waited)
+
+        def recorded_record(event: torch.cuda.Event, stream=None) -> None:
+            original_record(event, stream)
+            recorded_on[id(event)] = (
+                torch.cuda.current_stream() if stream is None else stream
+            )
+
+        def recorded_wait(event: torch.cuda.Event, stream=None) -> None:
+            original_wait(event, stream)
+            waited = recorded_on.get(id(event))
+            if self.is_recording and not inside_wait_stream[0] and waited is not None:
+                add_wait(
+                    torch.cuda.current_stream() if stream is None else stream, waited
+                )
+
+        torch.cuda.Stream.wait_stream = recorded_wait_stream
+        torch.cuda.Event.record = recorded_record
+        torch.cuda.Event.wait = recorded_wait
         try:
             yield
         finally:
-            torch.cuda.Stream.wait_stream = original
+            torch.cuda.Stream.wait_stream = original_wait_stream
+            torch.cuda.Event.record = original_record
+            torch.cuda.Event.wait = original_wait
 
     def _record(self, capture: Capture) -> None:
         index = len(self._records)

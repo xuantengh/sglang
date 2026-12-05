@@ -7,13 +7,13 @@ match into nodes of the captured fx.Graph that a replay can run.
 import functools
 import logging
 import operator
-import os
 from typing import Callable, Optional
 
 import msgspec
 import torch
 from torch import fx
 
+from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.kernels.ops.attention.mimo_rope_scale_qkv import mimo_rope_scale_qkv
 from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm, tiny_gemm_bf16
 from sglang.srt.debug_utils.graph_capture.boundary import attention_region
@@ -33,7 +33,7 @@ from sglang.srt.debug_utils.graph_capture.megakernel.mapping import (
     Status,
     map_graph,
 )
-from sglang.srt.debug_utils.graph_capture.megakernel.sm90 import lowm_moe
+from sglang.srt.debug_utils.graph_capture.megakernel.sm90 import dsv41, lowm_moe
 from sglang.srt.debug_utils.graph_capture.megakernel.unit import Context
 from sglang.srt.debug_utils.graph_capture.tracer import (
     Capture,
@@ -42,6 +42,7 @@ from sglang.srt.debug_utils.graph_capture.tracer import (
     view_after_mutation,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.models.mimo_v2 import MiMoV2Attention, MoEGate
 from sglang.srt.runtime_context import get_parallel
@@ -58,7 +59,8 @@ _COPIED_META = (META_MODULE_PATH, META_MODULE_TYPE, META_SHAPE, META_DTYPE)
 def _substitute(template, old: fx.Node, new: fx.Node):
     if template is old:
         return new
-    if isinstance(template, (tuple, list)):
+    # Plain containers only: a NamedTuple argument (a module's fixed material) holds no nodes.
+    if type(template) in (tuple, list):
         return type(template)(_substitute(item, old, new) for item in template)
     if isinstance(template, dict):
         return {key: _substitute(item, old, new) for key, item in template.items()}
@@ -238,10 +240,9 @@ def _lowm_moe(graph: fx.Graph, nodes: list[fx.Node], decoder: torch.nn.Module) -
     if any(kwargs.get(key, value) != value for key, value in _LOWM_MOE_KWARGS.items()):
         return False
 
-    if os.environ.get(_LOWM_MOE_SHARED_ENV) == "1":
-        if _fold_shared_expert(graph=graph, experts=experts):
-            return True
-        logger.warning("lowm_moe: shared expert of %s not folded", experts.name)
+    if _fold_shared_expert(graph=graph, experts=experts):
+        return True
+    logger.warning("lowm_moe: shared expert of %s not folded", experts.name)
 
     kernel = _insert_kernel(
         graph=graph,
@@ -253,10 +254,6 @@ def _lowm_moe(graph: fx.Graph, nodes: list[fx.Node], decoder: torch.nn.Module) -
     _replace(graph=graph, old=experts, new=kernel)
 
     return True
-
-
-# Research switch: also fold the block's shared expert and its gate into the low-row launches.
-_LOWM_MOE_SHARED_ENV = "SGL_GRAPH_EXEC_LOWM_MOE_SHARED"
 
 
 def _lowm_block(
@@ -276,6 +273,137 @@ def _lowm_block(
         down.weight_scale_inv,
         gate,
     )
+
+
+# Set by an experiment: fold the all-reduce after each folded MoE block into a hop (sm90/lowm_hop.cu).
+HOP = False
+
+
+def _lowm_block_reduce(
+    x,
+    topk_weights,
+    topk_ids,
+    w13,
+    w2,
+    w13_scale,
+    w2_scale,
+    gate_up,
+    down,
+    gate,
+    residual,
+    weight,
+    eps,
+    max_token_num,
+    use_attn_tp_group,
+):
+    from sglang.srt.layers import flashinfer_comm_fusion as fusion
+
+    rows = x.shape[0]
+    if rows <= lowm_moe.HOP_MAX_ROWS and fusion.ensure_workspace_initialized(
+        max_token_num=max_token_num,
+        hidden_dim=x.shape[-1],
+        dtype=x.dtype,
+        token_num=rows,
+        use_attn_tp_group=use_attn_tp_group,
+    ):
+        manager = fusion._get_workspace_manager(use_attn_tp_group)
+        workspace = manager.workspace
+        if (
+            manager.backend == "trtllm"
+            and workspace is not None
+            and workspace.world_size == lowm_moe.HOP_RANKS
+            and residual.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            lowm_moe.lowm_moe_se_hop(
+                x,
+                topk_ids.contiguous(),
+                topk_weights.contiguous(),
+                w13,
+                w13_scale,
+                w2,
+                w2_scale,
+                gate_up.weight,
+                gate_up.weight_scale_inv,
+                down.weight,
+                down.weight_scale_inv,
+                gate,
+                workspace=workspace.workspace_tensor,
+                rank=workspace.rank,
+            )
+            return lowm_moe.lowm_hop_reduce(
+                workspace=workspace.workspace_tensor,
+                rank=workspace.rank,
+                residual=residual,
+                weight=weight,
+                eps=eps,
+            )
+
+    out = _lowm_block(
+        x, topk_weights, topk_ids, w13, w2, w13_scale, w2_scale, gate_up, down, gate
+    )
+    return torch.ops.sglang.flashinfer_allreduce_residual_rmsnorm(
+        input_tensor=out,
+        residual=residual,
+        weight=weight,
+        eps=eps,
+        max_token_num=max_token_num,
+        use_attn_tp_group=use_attn_tp_group,
+    )
+
+
+_HOP_AR_KWARGS = {
+    "input_tensor",
+    "residual",
+    "weight",
+    "eps",
+    "max_token_num",
+    "use_attn_tp_group",
+}
+
+
+def _fold_all_reduce(*, graph: fx.Graph, block: fx.Node) -> bool:
+    """block -> views -> flashinfer_allreduce_residual_rmsnorm => one hop node in the all-reduce's place."""
+    views = []
+    node = block
+    while len(node.users) == 1:
+        (user,) = node.users
+        if user.target is not torch.ops.aten.view.default:
+            break
+        views.append(user)
+        node = user
+    if len(node.users) != 1:
+        return False
+    (all_reduce,) = node.users
+    if "flashinfer_allreduce_residual_rmsnorm" not in str(all_reduce.target):
+        return False
+    if all_reduce.args or set(all_reduce.kwargs) != _HOP_AR_KWARGS:
+        return False
+    kwargs = all_reduce.kwargs
+    if kwargs["input_tensor"] is not node:
+        return False
+
+    lowm_moe.build_hop()
+    fused = _insert_kernel(
+        graph=graph,
+        before=all_reduce,
+        function=_lowm_block_reduce,
+        args=(
+            *block.args,
+            kwargs["residual"],
+            kwargs["weight"],
+            kwargs["eps"],
+            kwargs["max_token_num"],
+            kwargs["use_attn_tp_group"],
+        ),
+        kwargs={},
+    )
+    fused.meta.pop(META_SHAPE, None)
+    _replace(graph=graph, old=all_reduce, new=fused)
+    for dead in (*reversed(views), block):
+        graph.erase_node(dead)
+
+    return True
 
 
 def _single_user(node: fx.Node) -> Optional[fx.Node]:
@@ -362,6 +490,7 @@ def _fold_shared_expert(*, graph: fx.Graph, experts: fx.Node) -> bool:
 
     # The gate weight is read after the routed experts; move it and the nodes it comes from ahead of them.
     _move_before(node=gate, anchor=experts)
+    lowm_moe.build_se(device=gate_up_layer.weight.device)
 
     args = experts.meta[META_REPLAY].args
     kernel = _insert_kernel(
@@ -383,6 +512,8 @@ def _fold_shared_expert(*, graph: fx.Graph, experts: fx.Node) -> bool:
         kwargs={},
     )
     _replace(graph=graph, old=written, new=kernel)
+    if HOP and not _fold_all_reduce(graph=graph, block=kernel):
+        logger.warning("lowm_moe: all-reduce after %s not folded", experts.name)
 
     # The block's old tail is dead now: the gate-add, the routed experts and the shared expert's chain.
     dead = [gate_add, alias, experts, shared_out, activation, activation_replay.args[1]]
@@ -411,18 +542,139 @@ def _lowm_linear_or(
     return original(layer, x, bias)
 
 
+def _lowm_linear_aux_or(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    bias,
+    aux_layer: torch.nn.Module,
+    *,
+    original: Callable,
+    aux_original: Callable,
+):
+    if (
+        x.dim() == 2
+        and x.shape[0] <= lowm_moe.LINEAR_MAX_ROWS
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
+        return lowm_moe.lowm_linear_aux(
+            x, layer.weight, layer.weight_scale_inv, aux_layer.weight
+        )
+
+    return original(layer, x, bias), aux_original(aux_layer, x, None)
+
+
+# lowm_wgmma.cu folds at most this many BF16 channels before its CTAs per split outnumber the FP8 tiles'.
+_AUX_MAX_CHANNELS = 64
+
+
+def _bf16_sibling(*, x: fx.Node, k: int) -> Optional[fx.Node]:
+    """An unquantized bias-free linear of the same input (GDN in_proj_ba beside in_proj_qkvz)."""
+    for user in x.users:
+        replay = user.meta.get(META_REPLAY)
+        if replay is None or len(replay.args) != 3 or replay.kwargs:
+            continue
+        layer, source, bias = replay.args
+        if (
+            not isinstance(layer, torch.nn.Module)
+            or source is not x
+            or bias is not None
+        ):
+            continue
+        if not isinstance(layer.quant_method, UnquantizedLinearMethod):
+            continue
+        weight = layer.weight
+        if (
+            weight.dtype == torch.bfloat16
+            and weight.dim() == 2
+            and weight.shape[1] == k
+            and weight.shape[0] <= _AUX_MAX_CHANNELS
+            and weight.is_contiguous()
+        ):
+            return user
+
+    return None
+
+
+def _lowm_linear_gated_or(
+    layer: torch.nn.Module,
+    core: torch.Tensor,
+    z: torch.Tensor,
+    norm: RMSNormGated,
+    *,
+    original: Callable,
+    norm_original: Callable,
+):
+    k = layer.weight.shape[1]
+    rows = core.numel() // k
+    if (
+        rows <= lowm_moe.LINEAR_MAX_ROWS
+        and core.dtype == z.dtype == torch.bfloat16
+        and core.is_contiguous()
+        and z.is_contiguous()
+    ):
+        return lowm_moe.lowm_linear_gated(
+            core.view(rows, k),
+            layer.weight,
+            layer.weight_scale_inv,
+            z,
+            norm.weight,
+            norm.eps,
+            norm.activation,
+        )
+
+    return original(layer, norm_original(norm, core, z).reshape(rows, k), None)
+
+
+def _gated_norm_source(x: fx.Node) -> Optional[tuple[fx.Node, list[fx.Node]]]:
+    """The layernorm_gated RMSNorm whose output reaches `x` through single-user views."""
+    chain = []
+    node = x
+    while node.target is torch.ops.aten.view.default and len(node.users) == 1:
+        chain.append(node)
+        node = node.args[0]
+    replay = node.meta.get(META_REPLAY)
+    if replay is None or len(node.users) != 1 or replay.kwargs or len(replay.args) != 3:
+        return None
+    norm = replay.args[0]
+    if not isinstance(norm, RMSNormGated):
+        return None
+    if (
+        norm.bias is not None
+        or not norm.norm_before_gate
+        or norm.group_size not in (None, 128)
+        or norm.weight.numel() != 128
+        or norm.weight.dtype != torch.bfloat16
+        or norm.activation not in lowm_moe.GATE_ACTIVATIONS
+    ):
+        return None
+
+    return node, chain
+
+
+def _named(function: Callable, **bound) -> Callable:
+    # fx names a node after its target's __name__, which a bare partial lacks.
+    return functools.update_wrapper(functools.partial(function, **bound), function)
+
+
 def _lowm_linear(
     graph: fx.Graph, nodes: list[fx.Node], decoder: torch.nn.Module
 ) -> bool:
     """Block-FP8 `LinearMethod.apply(layer, x, None)` -> sm90 lowm_linear at few rows."""
     (linear,) = nodes
     replay = linear.meta[META_REPLAY]
-    layers = [arg for arg in replay.args if isinstance(arg, torch.nn.Module)]
-    if len(layers) != 1 or len(replay.args) != 3 or replay.kwargs:
+    # RowParallelLinear passes the bias by keyword.
+    args = replay.args
+    if len(args) == 2 and replay.kwargs.keys() == {"bias"}:
+        args = (*args, replay.kwargs["bias"])
+    elif replay.kwargs:
+        return False
+    layers = [arg for arg in args if isinstance(arg, torch.nn.Module)]
+    if len(layers) != 1 or len(args) != 3:
         return False
 
     (layer,) = layers
-    if replay.args[0] is not layer or replay.args[2] is not None:
+    if args[0] is not layer or args[2] is not None:
         return False
     method = layer.quant_method
     if not isinstance(method, Fp8LinearMethod) or not method.block_quant:
@@ -432,18 +684,61 @@ def _lowm_linear(
     ):
         return False
 
+    gated = _gated_norm_source(args[1])
+    if gated is not None:
+        norm_node, views = gated
+        norm_replay = norm_node.meta[META_REPLAY]
+        norm, core, z = norm_replay.args
+        kernel = _insert_kernel(
+            graph=graph,
+            before=linear,
+            function=_named(
+                _lowm_linear_gated_or,
+                original=replay.function,
+                norm_original=norm_replay.function,
+            ),
+            args=(layer, core, z, norm),
+            kwargs={},
+        )
+        _replace(graph=graph, old=linear, new=kernel)
+        for node in (*views, norm_node):
+            graph.erase_node(node)
+        return True
+
+    sibling = _bf16_sibling(x=args[1], k=layer.weight.shape[1])
+    if sibling is None:
+        kernel = _insert_kernel(
+            graph=graph,
+            before=linear,
+            function=_named(_lowm_linear_or, original=replay.function),
+            args=args,
+            kwargs={},
+        )
+        _replace(graph=graph, old=linear, new=kernel)
+        return True
+
+    aux_replay = sibling.meta[META_REPLAY]
     kernel = _insert_kernel(
         graph=graph,
         before=linear,
-        # fx names a node after its target's __name__, which a bare partial lacks.
-        function=functools.update_wrapper(
-            functools.partial(_lowm_linear_or, original=replay.function),
-            _lowm_linear_or,
+        function=_named(
+            _lowm_linear_aux_or,
+            original=replay.function,
+            aux_original=aux_replay.function,
         ),
-        args=replay.args,
+        args=(*args, aux_replay.args[0]),
         kwargs={},
     )
-    _replace(graph=graph, old=linear, new=kernel)
+    kernel.meta.pop(META_SHAPE, None)
+    with graph.inserting_before(linear):
+        main, aux = (
+            graph.call_function(operator.getitem, (kernel, i)) for i in range(2)
+        )
+    for old, new in ((linear, main), (sibling, aux)):
+        for key in _COPIED_META:
+            if key in old.meta:
+                new.meta[key] = old.meta[key]
+        _replace(graph=graph, old=old, new=new)
 
     return True
 
@@ -673,6 +968,147 @@ def _rope_scale_qkv(
     return True
 
 
+def _written(region: fx.Node, arg: str) -> Optional[fx.Node]:
+    return next(
+        (
+            user
+            for user in region.users
+            if user.target is mutated_arg and user.kwargs["arg"] == arg
+        ),
+        None,
+    )
+
+
+def _drop_write(*, graph: fx.Graph, written: fx.Node) -> None:
+    """Point readers of a region's write back at the buffer it wrote into."""
+    (buffer,) = written.meta[META_REPLAY].args
+    _replace(graph=graph, old=written, new=buffer)
+
+
+def _hc_sublayer(
+    decoder: torch.nn.Module, scale: torch.Tensor
+) -> Optional[tuple[torch.nn.Module, bool]]:
+    """(decoder layer, whether it is the attention one) of the mHC owning `scale`."""
+    for layer in decoder.layers:
+        for attention, hc in ((True, layer.attn_hc), (False, layer.ffn_hc)):
+            if hc is not None and hc.scale is scale:
+                return layer, attention
+    return None
+
+
+def _squeezed(written: fx.Node) -> Optional[fx.Node]:
+    """mutated_arg -> view_after_mutation -> squeeze(1): what readers of a [T, 1, k] write take."""
+    (view,) = written.users
+    users = list(view.users)
+    if view.target is not view_after_mutation or len(users) != 1:
+        return None
+    (squeeze,) = users
+    return squeeze if squeeze.target is torch.ops.aten.squeeze.dim else None
+
+
+def _dsv41_stats_overlap(
+    graph: fx.Graph, nodes: list[fx.Node], decoder: torch.nn.Module
+) -> bool:
+    """The next mHC coefficients after the sublayer  =>  SGLang's same coefficient
+    call forked on a side stream as soon as the residual exists, joined where read."""
+    partial, last = nodes[0], nodes[-1]
+    if "_hc_mix_stats_" not in str(partial.target):
+        return False
+    if len(nodes) == 3 and "sinkhorn" in str(last.target) and len(last.args) == 6:
+        # TileLang sinkhorn into [T, 1, k] buffers, read through squeeze(1).
+        scale = last.args[1]
+        written = [_written(last, f"args_{index}") for index in (3, 4, 5)]
+        if any(node is None or len(node.users) != 1 for node in written):
+            return False
+        finals = [_squeezed(node) for node in written]
+    elif len(nodes) == 2 and "_hc_mix_reduce_sinkhorn_kernel" in str(last.target):
+        scale = last.args[2]
+        finals = [_written(last, f"arg{index}") for index in (4, 5, 6)]
+    else:
+        return False
+    flat = partial.args[0]
+    if (
+        any(node is None for node in finals)
+        or flat.target is not torch.ops.aten.view.default
+    ):
+        return False
+    owner = _hc_sublayer(decoder, operator.attrgetter(scale.target)(decoder))
+    if owner is None:
+        return False
+    layer, attention = owner
+
+    residual = flat.args[0]
+    with graph.inserting_after(residual):
+        fork = graph.call_function(
+            dsv41.fork_mix_stats, (residual,), {"layer": layer, "attention": attention}
+        )
+    order = {node: index for index, node in enumerate(graph.nodes)}
+    with graph.inserting_before(min(finals, key=order.__getitem__)):
+        join = graph.call_function(dsv41.join_mix_stats, (fork,), {})
+        coefficients = [
+            graph.call_function(operator.getitem, (join, index)) for index in range(3)
+        ]
+    for node in (fork, join):
+        node.meta[META_REPLAY] = ReplayCall(
+            function=node.target, args=node.args, kwargs=node.kwargs
+        )
+        node.meta[META_KIND] = KIND_REGION
+
+    for final, coefficient in zip(finals, coefficients):
+        _replace(graph=graph, old=final, new=coefficient)
+    for region in reversed(nodes):
+        for user in list(region.users):
+            if not user.users:
+                graph.erase_node(user)
+            else:
+                _drop_write(graph=graph, written=user)
+        graph.erase_node(region)
+
+    return True
+
+
+def _is_all_reduce(node: fx.Node) -> bool:
+    return node.op == "call_function" and "all_reduce" in str(node.target)
+
+
+def _dsv41_hop(graph: fx.Graph, nodes: list[fx.Node], decoder: torch.nn.Module) -> bool:
+    """all_reduce -> mHC post -> combine + RMSNorm  =>  one push-plane kernel."""
+    post, combine = nodes
+    reduced, residual, post_mix, comb, _ = post.args
+    if not _is_all_reduce(reduced) or len(reduced.users) != 1:
+        return False
+    (partial,) = [arg for arg in reduced.args if isinstance(arg, fx.Node)]
+    updated, normalized = _written(post, "arg4"), _written(combine, "Y")
+    collapsed, pre, weight, _, _, _, eps, _ = combine.args
+    if updated is None or normalized is None or collapsed.args[0] is not updated:
+        return False
+
+    rows = int(reduced.meta[META_SHAPE][0])
+    dsv41.prepare_hop(rows, torch.device("cuda", torch.cuda.current_device()))
+    kernel = _insert_kernel(
+        graph=graph,
+        before=combine,
+        function=dsv41.hop,
+        args=(partial, residual, post_mix, comb, pre, weight, eps),
+        kwargs={},
+    )
+    kernel.meta.pop(META_SHAPE, None)
+    with graph.inserting_before(combine):
+        new_updated, new_normalized = (
+            graph.call_function(operator.getitem, (kernel, index)) for index in range(2)
+        )
+
+    _replace(graph=graph, old=normalized, new=new_normalized)
+    graph.erase_node(combine)
+    if not collapsed.users:
+        graph.erase_node(collapsed)
+    _replace(graph=graph, old=updated, new=new_updated)
+    graph.erase_node(post)
+    graph.erase_node(reduced)
+
+    return True
+
+
 def _use_fused_qkv_eagerly(decoder: torch.nn.Module) -> None:
     for module in decoder.modules():
         if isinstance(module, MiMoV2Attention):
@@ -688,15 +1124,19 @@ REWRITERS: dict[str, Rewriter] = {
     "qwen3_5.lowm_in": _lowm_linear,
     "qwen3_5.lowm_out": _lowm_linear,
     "qwen3_5.lowm_se": _lowm_linear,
+    "deepseek_v41.hop": _dsv41_hop,
+    "deepseek_v41.stats_overlap": _dsv41_stats_overlap,
+    "deepseek_v41.stats_overlap_wide": _dsv41_stats_overlap,
 }
 
 # Unit -> prepares what its kernels need; False leaves the unit out.
 BUILDERS: dict[str, Callable[[], bool]] = {
     "mimo.sp_collectives": _build_sp_collectives,
     "qwen3_5.lowm_moe": lowm_moe.build,
-    "qwen3_5.lowm_in": lowm_moe.build,
-    "qwen3_5.lowm_out": lowm_moe.build,
-    "qwen3_5.lowm_se": lowm_moe.build,
+    "qwen3_5.lowm_in": lowm_moe.build_linear,
+    "qwen3_5.lowm_out": lowm_moe.build_linear,
+    "qwen3_5.lowm_se": lowm_moe.build_linear,
+    "deepseek_v41.hop": dsv41.build_hop,
 }
 
 
@@ -741,7 +1181,11 @@ def apply_units(
             built[match.unit] = BUILDERS.get(match.unit, lambda: True)()
         if not built[match.unit]:
             continue
-        if rewriter(capture.graph, [by_name[name] for name in match.nodes], decoder):
+        nodes = [by_name[name] for name in match.nodes]
+        # An earlier rewrite may have absorbed this match's nodes.
+        if not set(nodes) <= set(capture.graph.nodes):
+            continue
+        if rewriter(capture.graph, nodes, decoder):
             taken.append(match)
 
     capture.graph.lint()
